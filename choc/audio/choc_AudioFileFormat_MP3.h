@@ -72,7 +72,7 @@ private:
   #include <intrin.h>
  #endif /* defined(_MSC_VER) */
  #include <immintrin.h>
-#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
  #include <arm_neon.h>
 #endif
 
@@ -167,7 +167,7 @@ static constexpr int MAX_SCFI = ((MAX_SCF + 3) & ~3);
 
 #if !defined(MINIMP3_NO_SIMD)
 
-#if !defined(MINIMP3_ONLY_SIMD) && (defined(_M_X64) || defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64))
+#if !defined(MINIMP3_ONLY_SIMD) && (defined(_M_X64) || defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
 /* x64 always have SSE2, arm64 always have neon, no need for generic code */
 #define MINIMP3_ONLY_SIMD
 #endif /* SIMD checks... */
@@ -238,7 +238,7 @@ end:
     return g_have_simd - 1;
 #endif /* MINIMP3_ONLY_SIMD */
 }
-#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
 #define MINIMP3_HAVE_SSE 0
 #define MINIMP3_HAVE_SIMD 1
 #define MINIMP3_VSTORE vst1q_f32
@@ -252,7 +252,7 @@ end:
 #define MINIMP3_VMUL_S(x, s)  vmulq_f32(x, vmovq_n_f32(s))
 #define MINIMP3_VREV(x) vcombine_f32(vget_high_f32(vrev64q_f32(x)), vget_low_f32(vrev64q_f32(x)))
 typedef float32x4_t f4;
-static int have_simd()
+static int have_simd(void)
 {   /* TODO: detect neon for !MINIMP3_ONLY_SIMD */
     return 1;
 }
@@ -357,11 +357,26 @@ static unsigned hdr_sample_rate_hz(const uint8_t *h)
     return g_hz[MINIMP3_HDR_GET_SAMPLE_RATE(h)] >> (int)!MINIMP3_HDR_TEST_MPEG1(h) >> (int)!MINIMP3_HDR_TEST_NOT_MPEG25(h);
 }
 
+/**
+ * Returns the number of PCM samples per channel stored in one frame.
+ * Layer I always has 384 samples; Layer II always has 1152. Layer III has
+ * 1152 samples for MPEG-1 and 576 for MPEG-2/MPEG-2.5.
+ * @param h pointer to a 4-byte frame header
+ * @return samples per channel
+ */
 static unsigned hdr_frame_samples(const uint8_t *h)
 {
     return MINIMP3_HDR_IS_LAYER_1(h) ? 384 : (1152 >> (int)MINIMP3_HDR_IS_FRAME_576(h));
 }
 
+/**
+ * Computes the frame length in bytes, including the 4-byte header but not the
+ * padding slot (see hdr_padding). Free-format frames (bitrate index 0) do not
+ * carry their length, so free_format_size is returned for them.
+ * @param h pointer to a 4-byte frame header
+ * @param free_format_size fallback frame length for free-format streams
+ * @return frame length in bytes
+ */
 static int hdr_frame_bytes(const uint8_t *h, int free_format_size)
 {
     int frame_bytes = hdr_frame_samples(h)*hdr_bitrate_kbps(h)*125/hdr_sample_rate_hz(h);
@@ -581,8 +596,8 @@ static int L3_read_side_info(bs_t *bs, L3_gr_info_t *gr, const uint8_t *hdr)
 
     unsigned tables, scfsi = 0;
     int main_data_begin, part_23_sum = 0;
-    int sr_idx = MINIMP3_HDR_GET_MY_SAMPLE_RATE(hdr); sr_idx -= (sr_idx != 0);
     int gr_count = MINIMP3_HDR_IS_MONO(hdr) ? 1 : 2;
+    int sr_idx = MINIMP3_HDR_GET_MY_SAMPLE_RATE(hdr); sr_idx -= (sr_idx != 0);
 
     if (MINIMP3_HDR_TEST_MPEG1(hdr))
     {
@@ -755,6 +770,15 @@ static void L3_decode_scalefactors(const uint8_t *hdr, uint8_t *ist_pos, bs_t *b
     if (gr->n_short_sfb)
     {
         int sh = 3 - scf_shift;
+#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ >= 8))
+        /* n_long_sfb + n_short_sfb <= 39 by construction (see L3_read_side_info);
+           hint it to silence -Wstringop-overflow and drop the bounds branch.
+           GCC < 7 has no -Wstringop-overflow to silence, but mishandles the hint
+           and reports a bogus -Warray-bounds instead (issue #157), so don't emit
+           it there. */
+        if ((unsigned)(gr->n_long_sfb + gr->n_short_sfb) >= sizeof(iscf))
+            __builtin_unreachable();
+#endif
         for (i = 0; i < gr->n_short_sfb; i += 3)
         {
             iscf[gr->n_long_sfb + i + 0] += gr->subblock_gain[0] << sh;
@@ -1006,7 +1030,8 @@ static void L3_stereo_top_band(const float *right, const uint8_t *sfb, int nband
 static void L3_stereo_process(float *left, const uint8_t *ist_pos, const uint8_t *sfb, const uint8_t *hdr, int max_band[3], int mpeg2_sh)
 {
     static const float g_pan[7*2] = { 0,1,0.21132487f,0.78867513f,0.36602540f,0.63397460f,0.5f,0.5f,0.63397460f,0.36602540f,0.78867513f,0.21132487f,1,0 };
-    unsigned i, max_pos = MINIMP3_HDR_TEST_MPEG1(hdr) ? 7 : 64;
+    const uint8_t mpeg1 = MINIMP3_HDR_TEST_MPEG1(hdr);
+    unsigned i, max_pos = mpeg1 ? 7 : 64;
 
     for (i = 0; sfb[i]; i++)
     {
@@ -1014,7 +1039,7 @@ static void L3_stereo_process(float *left, const uint8_t *ist_pos, const uint8_t
         if ((int)i > max_band[i % 3] && ipos < max_pos)
         {
             float kl, kr, s = MINIMP3_HDR_TEST_MS_STEREO(hdr) ? 1.41421356f : 1;
-            if (MINIMP3_HDR_TEST_MPEG1(hdr))
+            if (mpeg1)
             {
                 kl = g_pan[2*ipos];
                 kr = g_pan[2*ipos + 1];
@@ -1428,9 +1453,9 @@ static void mp3d_DCT_II(float *grbuf, int n)
             MINIMP3_VSAVE4(3, t[3][7]);
         }
     } else
-#endif /* MINIMP3_HAVE_SIMD */
+#endif /* HAVE_SIMD */
 #ifdef MINIMP3_ONLY_SIMD
-    {} /* for MINIMP3_HAVE_SIMD=1, MINIMP3_ONLY_SIMD=1 case we do not need non-intrinsic "else" branch */
+    {} /* for HAVE_SIMD=1, MINIMP3_ONLY_SIMD=1 case we do not need non-intrinsic "else" branch */
 #else /* MINIMP3_ONLY_SIMD */
     for (; k < n; k++)
     {
@@ -1584,13 +1609,7 @@ static void mp3d_synth(float *xl, mp3d_sample_t *dstl, int nch, float *lins)
         MINIMP3_V0(0) MINIMP3_V2(1) MINIMP3_V1(2) MINIMP3_V2(3) MINIMP3_V1(4) MINIMP3_V2(5) MINIMP3_V1(6) MINIMP3_V2(7)
 
         {
-           #if _MSC_VER && (defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64))
-            const float scale_init[4] = { 1.0f/32768.0f, 1.0f/32768.0f, 1.0f/32768.0f, 1.0f/32768.0f };
-            static const f4 g_scale = vld1q_f32 (scale_init);
-           #else
-            static const f4 g_scale = { 1.0f/32768.0f, 1.0f/32768.0f, 1.0f/32768.0f, 1.0f/32768.0f };
-           #endif
-
+            const f4 g_scale = MINIMP3_VSET(1.0f/32768.0f);
             a = MINIMP3_VMUL(a, g_scale);
             b = MINIMP3_VMUL(b, g_scale);
 #if MINIMP3_HAVE_SSE
@@ -1658,6 +1677,7 @@ static void mp3d_synth_granule(float *qmf_state, float *grbuf, int nbands, int n
     }
 
     memcpy(lins, qmf_state, sizeof(float)*15*64);
+    memset(lins + 15*64, 0, sizeof(float)*64*nbands); /* zero workspace so no uninitialized floats reach qmf_state */
 
     for (i = 0; i < nbands; i += 2)
     {
@@ -1677,20 +1697,69 @@ static void mp3d_synth_granule(float *qmf_state, float *grbuf, int nbands, int n
     }
 }
 
+static int hdr_is_null(const uint8_t *hdr)
+{
+    return !hdr[0] && !hdr[1] && !hdr[2] && !hdr[3];
+}
+
+static int hdr_is_id3v1(const uint8_t *hdr, int bytes_left)
+{
+    /* same signature mp3dec_skip_id3v1() uses; pinning the size to a whole 128-byte tag
+       keeps a random "TAG" in audio data from being mistaken for end-of-stream */
+    return 128 == bytes_left && !memcmp(hdr, "TAG", 3);
+}
+
+static int hdr_is_null_or_tag(const uint8_t *hdr, int bytes_left)
+{
+    return hdr_is_null(hdr) || hdr_is_id3v1(hdr, bytes_left);
+}
+
+/**
+ * Verifies that a run of consecutive frame headers all match, so that a sync
+ * that only looks like a header can be rejected. The scan ends early (with
+ * success) once at least one header matched, either at the end of the buffer
+ * or at a trailing null/ID3v1 region.
+ * @param hdr pointer to the first 4-byte frame header
+ * @param mp3_bytes bytes remaining in the buffer starting at hdr
+ * @param frame_bytes free-format frame length to pass through to
+ *                    hdr_frame_bytes (see its free_format_size parameter); only
+ *                    consulted if a later frame has bitrate index 0
+ * @return 1 if the headers match, 0 if a following header differs
+ */
 static int mp3d_match_frame(const uint8_t *hdr, int mp3_bytes, int frame_bytes)
 {
     int i, nmatch;
     for (i = 0, nmatch = 0; nmatch < MAX_FRAME_SYNC_MATCHES; nmatch++)
     {
+        /* advance to the start of the next frame */
         i += hdr_frame_bytes(hdr + i, frame_bytes) + hdr_padding(hdr + i);
+        /* end of buffer, or trailing null/ID3v1 data: succeed if we already
+           matched at least one header */
         if (i + HDR_SIZE > mp3_bytes)
             return nmatch > 0;
+        if (hdr_is_null_or_tag(hdr + i, mp3_bytes - i))
+            return nmatch > 0;
+        /* a following header differs: the first header was not a real sync */
         if (!hdr_compare(hdr, hdr + i))
             return 0;
     }
     return 1;
 }
 
+/**
+ * Searches a buffer for the first valid MPEG frame and returns its offset. A
+ * candidate header is accepted when its computed length walks across up to
+ * MAX_FRAME_SYNC_MATCHES matching headers (or, at offset 0, exactly fills the
+ * buffer).
+ * @param mp3 pointer to the start of the buffer
+ * @param mp3_bytes number of bytes available from mp3
+ * @param free_format_bytes in/out free-format frame length used while scanning;
+ *                           reset to 0 when a candidate is rejected
+ * @param ptr_frame_bytes out: length in bytes (including the padding slot) of
+ *                           the found frame, or 0 if none was found
+ * @return byte offset of the found frame relative to mp3, or mp3_bytes if no
+ *         frame was found
+ */
 static int mp3d_find_frame(const uint8_t *mp3, int mp3_bytes, int *free_format_bytes, int *ptr_frame_bytes)
 {
     int i, k;
@@ -1701,6 +1770,8 @@ static int mp3d_find_frame(const uint8_t *mp3, int mp3_bytes, int *free_format_b
             int frame_bytes = hdr_frame_bytes(mp3, *free_format_bytes);
             int frame_and_padding = frame_bytes + hdr_padding(mp3);
 
+            /* free-format frame: the header carries no length, so look ahead
+               for two more matching headers to derive the frame size */
             for (k = HDR_SIZE; !frame_bytes && k < MAX_FREE_FORMAT_FRAME_SIZE && i + 2*k < mp3_bytes - HDR_SIZE; k++)
             {
                 if (hdr_compare(mp3, mp3 + k))
@@ -1733,12 +1804,24 @@ static void mp3dec_init(mp3dec_t *dec)
     dec->header[0] = 0;
 }
 
+/**
+ * Decodes one MPEG frame, first locating the next frame and skipping any
+ * leading garbage or ID3v2 tag.
+ * @param dec decoder state, initialized with mp3dec_init
+ * @param mp3 buffer of compressed MPEG data
+ * @param mp3_bytes number of bytes available in mp3
+ * @param pcm output buffer for PCM samples, or NULL to only inspect the header
+ * @param info receives frame metadata; info->frame_bytes is always set to the
+ *             number of consumed (or skippable) bytes, even when 0 is returned
+ * @return number of PCM samples per channel, or 0 on error/EOF
+ */
 static int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_sample_t *pcm, mp3dec_frame_info_t *info)
 {
     int i = 0, igr, frame_size = 0, success = 1;
     const uint8_t *hdr;
     bs_t bs_frame[1];
     mp3dec_scratch_t scratch;
+    memset(scratch.ist_pos, 0, sizeof(scratch.ist_pos)); /* avoid use-of-uninitialized-value (scfsi reuse) */
 
     if (mp3_bytes > 4 && dec->header[0] == 0xff && hdr_compare(dec->header, mp3))
     {
@@ -1792,7 +1875,7 @@ static int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes,
         {
             for (igr = 0; igr < (MINIMP3_HDR_TEST_MPEG1(hdr) ? 2 : 1); igr++, pcm += 576*info->channels)
             {
-                memset(scratch.grbuf[0], 0, 576*2*sizeof(float));
+                memset(scratch.grbuf, 0, sizeof(scratch.grbuf));
                 L3_decode(dec, &scratch, scratch.gr_info + igr*info->channels, info->channels);
                 mp3d_synth_granule(dec->qmf_state, scratch.grbuf[0], 18, info->channels, pcm, scratch.syn[0]);
             }
@@ -1806,7 +1889,7 @@ static int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes,
         L12_scale_info sci[1];
         L12_read_scale_info(hdr, bs_frame, sci);
 
-        memset(scratch.grbuf[0], 0, 576*2*sizeof(float));
+        memset(scratch.grbuf, 0, sizeof(scratch.grbuf));
         for (i = 0, igr = 0; igr < 3; igr++)
         {
             if (12 == (i += L12_dequantize_granule(scratch.grbuf[0] + i, bs_frame, sci, info->layer | 1)))
@@ -1814,7 +1897,7 @@ static int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes,
                 i = 0;
                 L12_apply_scf_384(sci, sci->scf + igr, scratch.grbuf[0]);
                 mp3d_synth_granule(dec->qmf_state, scratch.grbuf[0], 12, info->channels, pcm, scratch.syn[0]);
-                memset(scratch.grbuf[0], 0, 576*2*sizeof(float));
+                memset(scratch.grbuf, 0, sizeof(scratch.grbuf));
                 pcm += 384*info->channels;
             }
             if (bs_frame->pos > bs_frame->limit)
@@ -1934,9 +2017,11 @@ static void mp3dec_skip_id3v1(const uint8_t *buf, size_t *pbuf_size)
 #ifndef MINIMP3_NOSKIP_APEV2
     if (buf_size > 32 && !memcmp(buf + buf_size - 32, "APETAGEX", 8))
     {
+        const uint8_t *tag;
+        uint32_t tag_size;
         buf_size -= 32;
-        const uint8_t *tag = buf + buf_size + 8 + 4;
-        uint32_t tag_size = (uint32_t)(tag[3] << 24) | (tag[2] << 16) | (tag[1] << 8) | tag[0];
+        tag = buf + buf_size + 8 + 4;
+        tag_size = ((uint32_t)tag[3] << 24) | (tag[2] << 16) | (tag[1] << 8) | tag[0];
         if (buf_size >= tag_size)
             buf_size -= tag_size;
     }
@@ -1995,6 +2080,10 @@ static int mp3dec_check_vbrtag(const uint8_t *frame, int frame_size, uint32_t *f
     /  MPEG2 & 2.5     9     17*/
     bs_t bs[1];
     L3_gr_info_t gr_info[4];
+    size_t frame_size_u;
+    size_t tag_off;
+    const uint8_t *tag;
+    int flags;
     if (frame_size < (int)(HDR_SIZE + 8))
         return 0;
     bs_init(bs, frame + HDR_SIZE, frame_size - HDR_SIZE);
@@ -2003,21 +2092,21 @@ static int mp3dec_check_vbrtag(const uint8_t *frame, int frame_size, uint32_t *f
     if (L3_read_side_info(bs, gr_info, frame) < 0)
         return 0; /* side info corrupted */
 
-    size_t frame_size_u = (size_t)frame_size;
-    size_t tag_off = HDR_SIZE + bs->pos/8;
+    frame_size_u = (size_t)frame_size;
+    tag_off = HDR_SIZE + bs->pos/8;
     if (tag_off > frame_size_u || frame_size_u - tag_off < 8)
         return 0;
-    const uint8_t *tag = frame + tag_off;
+    tag = frame + tag_off;
     if (memcmp(g_xing_tag, tag, 4) && memcmp(g_info_tag, tag, 4))
         return 0;
-    int flags = tag[7];
+    flags = tag[7];
     if (!((flags & FRAMES_FLAG)))
         return -1;
     tag_off += 8;
     if (frame_size_u - tag_off < 4)
         return 0;
     tag = frame + tag_off;
-    *frames = (uint32_t)(tag[0] << 24) | (tag[1] << 16) | (tag[2] << 8) | tag[3];
+    *frames = ((uint32_t)tag[0] << 24) | (tag[1] << 16) | (tag[2] << 8) | tag[3];
     tag_off += 4;
     if (flags & BYTES_FLAG)
     {
@@ -2056,25 +2145,26 @@ static int mp3dec_check_vbrtag(const uint8_t *frame, int frame_size, uint32_t *f
 int mp3dec_iterate_buf(const uint8_t *buf, size_t buf_size, MP3D_ITERATE_CB callback, void *user_data)
 {
     const uint8_t *orig_buf = buf;
+    mp3dec_frame_info_t frame_info;
     if (!buf || (size_t)-1 == buf_size || !callback)
         return MP3D_E_PARAM;
     /* skip id3 */
     mp3dec_skip_id3(&buf, &buf_size);
     if (!buf_size)
         return 0;
-    mp3dec_frame_info_t frame_info;
     memset(&frame_info, 0, sizeof(frame_info));
     do
     {
         int free_format_bytes = 0, frame_size = 0, ret;
-        int i = mp3d_find_frame(buf, buf_size, &free_format_bytes, &frame_size);
+        int i = mp3d_find_frame(buf, (int)buf_size, &free_format_bytes, &frame_size);
+        const uint8_t *hdr;
         buf      += i;
         buf_size -= i;
         if (i && !frame_size)
             continue;
         if (!frame_size)
             break;
-        const uint8_t *hdr = buf;
+        hdr = buf;
         frame_info.channels = MINIMP3_HDR_IS_MONO(hdr) ? 1 : 2;
         frame_info.hz = hdr_sample_rate_hz(hdr);
         frame_info.layer = 4 - MINIMP3_HDR_GET_LAYER(hdr);
@@ -2094,18 +2184,21 @@ int mp3dec_iterate_buf(const uint8_t *buf, size_t buf_size, MP3D_ITERATE_CB call
 
 int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERATE_CB callback, void *user_data)
 {
-    if (!io || !buf || (size_t)-1 == buf_size || buf_size < MINIMP3_BUF_SIZE || !callback)
-        return MP3D_E_PARAM;
-    size_t filled = io->read(buf, MINIMP3_ID3_DETECT_SIZE, io->read_data), consumed = 0;
+    size_t filled, consumed = 0;
+    size_t id3v2size;
     uint64_t readed = 0;
     mp3dec_frame_info_t frame_info;
     int eof = 0;
+
+    if (!io || !buf || (size_t)-1 == buf_size || buf_size < MINIMP3_BUF_SIZE || !callback)
+        return MP3D_E_PARAM;
+    filled = io->read(buf, MINIMP3_ID3_DETECT_SIZE, io->read_data), consumed = 0;
     memset(&frame_info, 0, sizeof(frame_info));
     if (filled > MINIMP3_ID3_DETECT_SIZE)
         return MP3D_E_IOERROR;
     if (MINIMP3_ID3_DETECT_SIZE != filled)
         return 0;
-    size_t id3v2size = mp3dec_skip_id3v2(buf, filled);
+    id3v2size = mp3dec_skip_id3v2(buf, filled);
     if (id3v2size)
     {
         if (io->seek(id3v2size, io->seek_data))
@@ -2126,7 +2219,8 @@ int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERA
     do
     {
         int free_format_bytes = 0, frame_size = 0, ret;
-        int i = mp3d_find_frame(buf + consumed, filled - consumed, &free_format_bytes, &frame_size);
+        int i = mp3d_find_frame(buf + consumed, (int)(filled - consumed), &free_format_bytes, &frame_size);
+        const uint8_t *hdr;
         if (i && !frame_size)
         {
             consumed += i;
@@ -2134,7 +2228,7 @@ int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERA
         }
         if (!frame_size)
             break;
-        const uint8_t *hdr = buf + consumed + i;
+        hdr = buf + consumed + i;
         frame_info.channels = MINIMP3_HDR_IS_MONO(hdr) ? 1 : 2;
         frame_info.hz = hdr_sample_rate_hz(hdr);
         frame_info.layer = 4 - MINIMP3_HDR_GET_LAYER(hdr);
@@ -2151,10 +2245,11 @@ int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERA
         consumed += i + frame_size;
         if (!eof && filled - consumed < MINIMP3_BUF_SIZE)
         {   /* keep minimum 10 consecutive mp3 frames (~16KB) worst case */
+            size_t readed;
             memmove(buf, buf + consumed, filled - consumed);
             filled -= consumed;
             consumed = 0;
-            size_t readed = io->read(buf + filled, buf_size - filled, io->read_data);
+            readed = io->read(buf + filled, buf_size - filled, io->read_data);
             if (readed > (buf_size - filled))
                 return MP3D_E_IOERROR;
             if (readed != (buf_size - filled))
@@ -2204,11 +2299,12 @@ static int mp3dec_load_index(void *user_data, const uint8_t *frame, int frame_si
         return MP3D_E_USER;
     if (dec->index.num_frames + 1 > dec->index.capacity)
     {
+        mp3dec_frame_t *alloc_buf;
         if (!dec->index.capacity)
             dec->index.capacity = 4096;
         else
             dec->index.capacity *= 2;
-        mp3dec_frame_t *alloc_buf = (mp3dec_frame_t *)realloc((void*)dec->index.frames, sizeof(mp3dec_frame_t)*dec->index.capacity);
+        alloc_buf = (mp3dec_frame_t *)realloc((void*)dec->index.frames, sizeof(mp3dec_frame_t)*dec->index.capacity);
         if (!alloc_buf)
             return MP3D_E_MEMORY;
         dec->index.frames = alloc_buf;
@@ -2219,7 +2315,7 @@ static int mp3dec_load_index(void *user_data, const uint8_t *frame, int frame_si
     if (!dec->buffer_samples && dec->index.num_frames < 256)
     {   /* for some cutted mp3 frames, bit-reservoir not filled and decoding can't be started from first frames */
         /* try to decode up to 255 first frames till samples starts to decode */
-        dec->buffer_samples = mp3dec_decode_frame(&dec->mp3d, frame, std::min (buf_size, (size_t) 0x7fffffff), dec->buffer, info);
+        dec->buffer_samples = mp3dec_decode_frame(&dec->mp3d, frame, (int)std::min (buf_size, (size_t) 0x7fffffff), dec->buffer, info);
         dec->samples += dec->buffer_samples*info->channels;
     } else
         dec->samples += hdr_frame_samples(frame)*info->channels;
@@ -2267,8 +2363,13 @@ static int mp3dec_ex_seek(mp3dec_ex_t *dec, uint64_t position)
         dec->cur_sample = 0;
         goto do_exit;
     }
+    if (dec->samples && position > dec->samples)
+        position = dec->samples;
     dec->cur_sample = position;
-    position += dec->start_delay;
+    if (position > (UINT64_MAX - (uint64_t)dec->start_delay))
+        position = UINT64_MAX;
+    else
+        position += dec->start_delay;
     if (0 == position)
     {   /* optimize seek to zero, no index needed */
 seek_zero:
@@ -2283,9 +2384,10 @@ seek_zero:
         dec->buffer_samples = 0;
         if (dec->io)
         {
+            int ret;
             if (dec->io->seek(dec->start_offset, dec->io->seek_data))
                 return MP3D_E_IOERROR;
-            int ret = mp3dec_iterate_cb(dec->io, (uint8_t *)dec->file.buffer, dec->file.size, mp3dec_load_index, dec);
+            ret = mp3dec_iterate_cb(dec->io, (uint8_t *)dec->file.buffer, dec->file.size, mp3dec_load_index, dec);
             if (ret && MP3D_E_USER != ret)
                 return ret;
         } else
@@ -2328,10 +2430,11 @@ seek_zero:
                 const uint8_t *hdr;
                 if (dec->io)
                 {
+                    size_t readed;
                     hdr = dec->file.buffer;
                     if (dec->io->seek(dec->index.frames[i - 1].offset, dec->io->seek_data))
                         return MP3D_E_IOERROR;
-                    size_t readed = dec->io->read((uint8_t *)hdr, HDR_SIZE, dec->io->read_data);
+                    readed = dec->io->read((uint8_t *)hdr, HDR_SIZE, dec->io->read_data);
                     if (readed != HDR_SIZE)
                         return MP3D_E_IOERROR;
                     frame_size = hdr_frame_bytes(hdr, dec->free_format_bytes) + hdr_padding(hdr);
@@ -2356,21 +2459,32 @@ seek_zero:
         }
     }
     dec->offset = dec->index.frames[i].offset;
-    dec->to_skip = position - dec->index.frames[i].sample;
+    if (position > dec->index.frames[i].sample)
+    {
+        uint64_t to_skip64 = position - dec->index.frames[i].sample;
+        dec->to_skip = (to_skip64 > (uint64_t)0x7fffffff) ? 0x7fffffff : (int)to_skip64;
+    } else
+        dec->to_skip = 0;
     while ((i + 1) < dec->index.num_frames && !dec->index.frames[i].sample && !dec->index.frames[i + 1].sample)
     {   /* skip not decodable first frames */
         const uint8_t *hdr;
+        int frame_samples;
         if (dec->io)
         {
+            size_t readed;
             hdr = dec->file.buffer;
             if (dec->io->seek(dec->index.frames[i].offset, dec->io->seek_data))
                 return MP3D_E_IOERROR;
-            size_t readed = dec->io->read((uint8_t *)hdr, HDR_SIZE, dec->io->read_data);
+            readed = dec->io->read((uint8_t *)hdr, HDR_SIZE, dec->io->read_data);
             if (readed != HDR_SIZE)
                 return MP3D_E_IOERROR;
         } else
             hdr = dec->file.buffer + dec->index.frames[i].offset;
-        dec->to_skip += hdr_frame_samples(hdr)*dec->info.channels;
+        frame_samples = hdr_frame_samples(hdr)*dec->info.channels;
+        if (dec->to_skip > (0x7fffffff - frame_samples))
+            dec->to_skip = 0x7fffffff;
+        else
+            dec->to_skip += frame_samples;
         i++;
     }
 do_exit:
@@ -2390,6 +2504,9 @@ do_exit:
 
 static size_t mp3dec_ex_read_frame(mp3dec_ex_t *dec, mp3d_sample_t **buf, mp3dec_frame_info_t *frame_info, size_t max_samples)
 {
+    uint64_t end_offset;
+    size_t out_samples;
+    int eof = 0;
     if (!dec || !buf || !frame_info)
     {
         if (dec)
@@ -2401,8 +2518,7 @@ static size_t mp3dec_ex_read_frame(mp3dec_ex_t *dec, mp3d_sample_t **buf, mp3dec
     if (dec->last_error)
         return 0; /* error eof state, seek can reset it */
     *buf = NULL;
-    uint64_t end_offset = dec->end_offset ? dec->end_offset : dec->file.size;
-    int eof = 0;
+    end_offset = dec->end_offset ? dec->end_offset : dec->file.size;
     while (dec->buffer_consumed == dec->buffer_samples)
     {
         const uint8_t *dec_buf;
@@ -2410,10 +2526,11 @@ static size_t mp3dec_ex_read_frame(mp3dec_ex_t *dec, mp3d_sample_t **buf, mp3dec
         {
             if (!eof && (dec->input_filled - dec->input_consumed) < MINIMP3_BUF_SIZE)
             {   /* keep minimum 10 consecutive mp3 frames (~16KB) worst case */
+                size_t readed;
                 memmove((uint8_t*)dec->file.buffer, (uint8_t*)dec->file.buffer + dec->input_consumed, dec->input_filled - dec->input_consumed);
                 dec->input_filled -= dec->input_consumed;
                 dec->input_consumed = 0;
-                size_t readed = dec->io->read((uint8_t*)dec->file.buffer + dec->input_filled, dec->file.size - dec->input_filled, dec->io->read_data);
+                readed = dec->io->read((uint8_t*)dec->file.buffer + dec->input_filled, dec->file.size - dec->input_filled, dec->io->read_data);
                 if (readed > (dec->file.size - dec->input_filled))
                 {
                     dec->last_error = MP3D_E_IOERROR;
@@ -2428,15 +2545,18 @@ static size_t mp3dec_ex_read_frame(mp3dec_ex_t *dec, mp3d_sample_t **buf, mp3dec
             dec_buf = dec->file.buffer + dec->input_consumed;
             if (!(dec->input_filled - dec->input_consumed))
                 return 0;
-            dec->buffer_samples = mp3dec_decode_frame(&dec->mp3d, dec_buf, dec->input_filled - dec->input_consumed, dec->buffer, frame_info);
+            dec->buffer_samples = mp3dec_decode_frame(&dec->mp3d, dec_buf, (int)(dec->input_filled - dec->input_consumed), dec->buffer, frame_info);
             dec->input_consumed += frame_info->frame_bytes;
         } else
         {
+            uint64_t buf_size;
+            if (dec->offset >= end_offset)
+                return 0;
             dec_buf = dec->file.buffer + dec->offset;
-            uint64_t buf_size = end_offset - dec->offset;
+            buf_size = end_offset - dec->offset;
             if (!buf_size)
                 return 0;
-            dec->buffer_samples = mp3dec_decode_frame(&dec->mp3d, dec_buf, std::min (buf_size, (uint64_t) 0x7fffffff), dec->buffer, frame_info);
+            dec->buffer_samples = mp3dec_decode_frame(&dec->mp3d, dec_buf, (int)std::min (buf_size, (uint64_t) 0x7fffffff), dec->buffer, frame_info);
         }
         dec->buffer_consumed = 0;
         if (dec->info.hz != frame_info->hz || dec->info.layer != frame_info->layer)
@@ -2448,7 +2568,7 @@ return_e_decode:
         if (dec->buffer_samples)
         {
             dec->buffer_samples *= frame_info->channels;
-            if (dec->to_skip)
+            if (dec->to_skip > 0)
             {
                 size_t skip = std::min (dec->buffer_samples, dec->to_skip);
                 dec->buffer_consumed += skip;
@@ -2462,7 +2582,7 @@ return_e_decode:
             {
                 goto return_e_decode;
             }
-        } else if (dec->to_skip)
+        } else if (dec->to_skip > 0)
         {   /* In mp3 decoding not always can start decode from any frame because of bit reservoir,
                count skip samples for such frames */
             int frame_samples = hdr_frame_samples(dec_buf)*frame_info->channels;
@@ -2470,7 +2590,7 @@ return_e_decode:
         }
         dec->offset += frame_info->frame_bytes;
     }
-    size_t out_samples = std::min ((size_t)(dec->buffer_samples - dec->buffer_consumed), max_samples);
+    out_samples = std::min ((size_t)(dec->buffer_samples - dec->buffer_consumed), max_samples);
     if (dec->detected_samples)
     {   /* count decoded samples to properly cut padding */
         if (dec->cur_sample + out_samples >= dec->detected_samples)
@@ -2484,6 +2604,7 @@ return_e_decode:
 
 int mp3dec_ex_open_cb(mp3dec_ex_t *dec, mp3dec_io_t *io, int flags)
 {
+    int ret;
     if (!dec || !io || (flags & (~MP3D_FLAGS_MASK)))
         return MP3D_E_PARAM;
     memset(dec, 0, sizeof(*dec));
@@ -2498,7 +2619,7 @@ int mp3dec_ex_open_cb(mp3dec_ex_t *dec, mp3dec_io_t *io, int flags)
     mp3dec_init(&dec->mp3d);
     if (io->seek(0, io->seek_data))
         return MP3D_E_IOERROR;
-    int ret = mp3dec_iterate_cb(io, (uint8_t *)dec->file.buffer, dec->file.size, mp3dec_load_index, dec);
+    ret = mp3dec_iterate_cb(io, (uint8_t *)dec->file.buffer, dec->file.size, mp3dec_load_index, dec);
     if (ret && MP3D_E_USER != ret)
         return ret;
     if (dec->io->seek(dec->start_offset, dec->io->seek_data))
