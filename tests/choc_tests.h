@@ -3318,6 +3318,76 @@ inline void testAudioFileFormat (choc::test::TestProgress& progress)
     }
 
     {
+        CHOC_TEST (MP3IndexScanNeverReadsPastTheFilledBuffer)
+
+        // The size handed to the index callback must start at the frame, not at the bytes skipped before it
+        static constexpr size_t junkBeforeFirstFrame = 100;
+        static constexpr size_t frameBytes = 417;
+        static constexpr size_t frameCount = 20;
+        const char frameHeader[] = { '\xff', '\xfb', '\x90', '\x00' };
+
+        std::string mp3 (junkBeforeFirstFrame, '\0');
+        for (size_t frame = 0; frame < frameCount; ++frame)
+        {
+            std::string frameData (frameBytes, '\0');
+            std::copy (std::begin (frameHeader), std::end (frameHeader), frameData.begin());
+            mp3 += frameData;
+        }
+
+        struct MemoryStream
+        {
+            const std::string& data;
+            size_t position = 0;
+        };
+
+        MemoryStream stream { mp3 };
+
+        choc::audio::minimp3::mp3dec_io_t io {};
+        io.read = [] (void* buffer, size_t size, void* userData) -> size_t
+        {
+            auto& s = *static_cast<MemoryStream*> (userData);
+            auto bytes = std::min (size, s.data.size() - s.position);
+            std::memcpy (buffer, s.data.data() + s.position, bytes);
+            s.position += bytes;
+            return bytes;
+        };
+        io.read_data = &stream;
+        io.seek = [] (uint64_t position, void* userData) -> int
+        {
+            static_cast<MemoryStream*> (userData)->position = static_cast<size_t> (position);
+            return 0;
+        };
+        io.seek_data = &stream;
+
+        struct ScanBounds
+        {
+            const uint8_t* bufferStart = nullptr;
+            size_t dataSize = 0;
+            bool isEveryFrameInsideTheData = true;
+            int framesSeen = 0;
+        };
+
+        std::vector<uint8_t> buffer (128 * 1024);
+        ScanBounds bounds { buffer.data(), mp3.size() };
+
+        choc::audio::minimp3::mp3dec_iterate_cb (&io, buffer.data(), buffer.size(),
+            [] (void* userData, const uint8_t* frame, int, int, size_t bytesFromFrame, uint64_t, choc::audio::minimp3::mp3dec_frame_info_t*) -> int
+            {
+                auto& b = *static_cast<ScanBounds*> (userData);
+                auto frameOffset = static_cast<size_t> (frame - b.bufferStart);
+
+                if (frameOffset + bytesFromFrame > b.dataSize)
+                    b.isEveryFrameInsideTheData = false;
+
+                ++b.framesSeen;
+                return 0;
+            }, &bounds);
+
+        CHOC_EXPECT_TRUE (bounds.framesSeen > 0);
+        CHOC_EXPECT_TRUE (bounds.isEveryFrameInsideTheData);
+    }
+
+    {
         CHOC_TEST (WAVSecondFmtChunkDescribingSmallerSamples)
 
         choc::audio::WAVAudioFileFormat<true> wavFormat;
