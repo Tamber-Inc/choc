@@ -17627,13 +17627,16 @@ struct FLACAudioFileFormat<supportWriting>::Implementation
             }
             catch (...) {}
 
-            if (s.eof())
-            {
-                s.clear();
-                *bytes = (size_t) s.gcount();
-            }
+            if (! s.eof())
+                return flac::FLAC__STREAM_DECODER_READ_STATUS_ABORT;
 
-            return flac::FLAC__STREAM_DECODER_READ_STATUS_CONTINUE;
+            // libFLAC asks again for as long as it is told CONTINUE, so a read that
+            // hits the end with nothing must say so or the decoder never returns.
+            s.clear();
+            *bytes = (size_t) s.gcount();
+
+            return *bytes == 0 ? flac::FLAC__STREAM_DECODER_READ_STATUS_END_OF_STREAM
+                               : flac::FLAC__STREAM_DECODER_READ_STATUS_CONTINUE;
         }
 
         static flac::FLAC__StreamDecoderSeekStatus seekCallback (const flac::FLAC__StreamDecoder*, flac::FLAC__uint64 absolute_byte_offset, void* context)
@@ -17687,7 +17690,14 @@ struct FLACAudioFileFormat<supportWriting>::Implementation
 
         static flac::FLAC__StreamDecoderWriteStatus writeCallback (const flac::FLAC__StreamDecoder*, const flac::FLAC__Frame* frame, const flac::FLAC__int32* const* buffer, void* context)
         {
-            static_cast<FLACReader*> (context)->handleFrames (buffer, static_cast<uint32_t> (frame->header.blocksize));
+            auto& reader = *static_cast<FLACReader*> (context);
+
+            // libFLAC hands over one buffer per channel the frame carries, which a broken
+            // file can make fewer than the STREAMINFO channel count the cache copies
+            if (! reader.isDummyLengthScan && frame->header.channels != reader.properties.numChannels)
+                return flac::FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+
+            reader.handleFrames (buffer, static_cast<uint32_t> (frame->header.blocksize));
             return flac::FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
         }
 

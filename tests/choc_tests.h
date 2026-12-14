@@ -3514,6 +3514,55 @@ inline void testAudioFileRoundTrip (choc::test::TestProgress& progress, choc::au
     CHOC_CATCH_UNEXPECTED_EXCEPTION
 }
 
+inline std::string createTestFile (choc::audio::AudioFileFormat& format, choc::audio::BitDepth bitDepth,
+                                   uint32_t numChannels, uint32_t numFrames)
+{
+    auto out = std::make_shared<std::ostringstream> (std::ios::binary);
+
+    choc::audio::AudioFileProperties props;
+    props.bitDepth = bitDepth;
+    props.sampleRate = 44100.0;
+    props.numChannels = numChannels;
+
+    auto source = choc::buffer::ChannelArrayBuffer<float> (numChannels, numFrames);
+
+    for (uint32_t i = 0; i < numChannels; ++i)
+        choc::oscillator::render<choc::oscillator::Sine<float>> (source.getChannel (i), 440.0 + 100.0 * i, props.sampleRate);
+
+    {
+        auto writer = format.createWriter (out, props);
+        writer->appendFrames (source);
+    }
+
+    return out->str();
+}
+
+inline std::string withWAVBlockAlign (std::string wav, uint16_t blockAlign)
+{
+    // nBlockAlign follows the fmt chunk's id, size, format tag, channels, sample rate and byte rate
+    auto blockAlignPos = wav.find ("fmt ") + 20;
+    wav[blockAlignPos]     = static_cast<char> (blockAlign & 0xff);
+    wav[blockAlignPos + 1] = static_cast<char> (blockAlign >> 8);
+    return wav;
+}
+
+template <typename FileFormat>
+inline std::unique_ptr<choc::audio::AudioFileReader> createTestReader (std::string data)
+{
+    return FileFormat().createReader (std::make_shared<std::istringstream> (std::move (data)));
+}
+
+// A decoder that never returns would hang the whole test run, so the work runs on a detached
+// thread and is abandoned if it hasn't finished in time
+template <typename Function>
+inline bool finishesWithin (std::chrono::milliseconds timeout, Function&& fn)
+{
+    auto task = std::make_shared<std::packaged_task<void()>> (std::forward<Function> (fn));
+    auto result = task->get_future();
+    std::thread ([task] { (*task)(); }).detach();
+    return result.wait_for (timeout) == std::future_status::ready;
+}
+
 inline void testAudioFileFormat (choc::test::TestProgress& progress)
 {
     CHOC_CATEGORY (AudioFileFormat);
@@ -3587,6 +3636,202 @@ inline void testAudioFileFormat (choc::test::TestProgress& progress)
                 }
             }
         }
+    }
+
+    {
+        CHOC_TEST (WAVBlockAlignNarrowerThanAFrame)
+
+        choc::audio::WAVAudioFileFormat<true> wavFormat;
+        // Each read decodes numChannels * sampleStride bytes per frame, so a block align smaller
+        // than that reads past the end of the reader's raw data buffer
+        auto wav = createTestFile (wavFormat, choc::audio::BitDepth::float32, 64, 1024);
+        CHOC_EXPECT_TRUE (createTestReader<choc::audio::WAVAudioFileFormat<false>> (wav) != nullptr);
+        CHOC_EXPECT_TRUE (createTestReader<choc::audio::WAVAudioFileFormat<false>> (withWAVBlockAlign (wav, 4)) == nullptr);
+    }
+
+    {
+        CHOC_TEST (WAVBlockAlignWiderThanTheReadBuffer)
+
+        choc::audio::WAVAudioFileFormat<true> wavFormat;
+        // A frame wider than the raw data buffer means zero frames per read, so readFrames never advances
+        auto wav = withWAVBlockAlign (createTestFile (wavFormat, choc::audio::BitDepth::int16, 1, 1024), 4096);
+        CHOC_EXPECT_TRUE (createTestReader<choc::audio::WAVAudioFileFormat<false>> (wav) == nullptr);
+    }
+
+    {
+        CHOC_TEST (FLACThatEndsEarly)
+
+        choc::audio::FLACAudioFileFormat<true> flacFormat;
+        auto flac = createTestFile (flacFormat, choc::audio::BitDepth::int16, 1, 44100);
+
+        for (auto truncated : { flac.substr (0, flac.length() / 2), std::string ("fLaC") })
+        {
+            auto readAllFrames = std::make_shared<std::atomic<bool>> (true);
+
+            CHOC_EXPECT_TRUE (finishesWithin (std::chrono::seconds (5), [truncated, readAllFrames]
+            {
+                auto reader = createTestReader<choc::audio::FLACAudioFileFormat<false>> (truncated);
+
+                if (reader == nullptr)
+                {
+                    *readAllFrames = false;
+                    return;
+                }
+
+                auto buffer = choc::buffer::ChannelArrayBuffer<float> (reader->getProperties().numChannels,
+                                                                       static_cast<choc::buffer::FrameCount> (reader->getProperties().numFrames));
+                *readAllFrames = reader->readFrames (0, buffer.getView());
+            }));
+
+            CHOC_EXPECT_FALSE (readAllFrames->load());
+        }
+    }
+
+    {
+        CHOC_TEST (WAVBextChunkShorterThanItsFields)
+
+        choc::audio::WAVAudioFileFormat<true> wavFormat;
+        auto wav = createTestFile (wavFormat, choc::audio::BitDepth::int16, 1, 1024);
+
+        // The broadcast extension's fixed fields run past a 4-byte chunk, after which
+        // the length of its coding history wrapped to gigabytes
+        std::string bext = "bext";
+        bext += std::string ("\x04\0\0\0abcd", 8);
+        wav.insert (12, bext);
+
+        auto riffSize = static_cast<uint32_t> (wav.size() - 8);
+        for (int i = 0; i < 4; ++i)
+            wav[4 + static_cast<size_t> (i)] = static_cast<char> ((riffSize >> (8 * i)) & 0xff);
+
+        CHOC_EXPECT_TRUE (createTestReader<choc::audio::WAVAudioFileFormat<false>> (wav) != nullptr);
+    }
+
+    {
+        CHOC_TEST (MP3IndexScanNeverReadsPastTheFilledBuffer)
+
+        // The size handed to the index callback must start at the frame, not at the bytes skipped before it
+        static constexpr size_t junkBeforeFirstFrame = 100;
+        static constexpr size_t frameBytes = 417;
+        static constexpr size_t frameCount = 20;
+        const char frameHeader[] = { '\xff', '\xfb', '\x90', '\x00' };
+
+        std::string mp3 (junkBeforeFirstFrame, '\0');
+        for (size_t frame = 0; frame < frameCount; ++frame)
+        {
+            std::string frameData (frameBytes, '\0');
+            std::copy (std::begin (frameHeader), std::end (frameHeader), frameData.begin());
+            mp3 += frameData;
+        }
+
+        struct MemoryStream
+        {
+            const std::string& data;
+            size_t position = 0;
+        };
+
+        MemoryStream stream { mp3 };
+
+        choc::audio::minimp3::mp3dec_io_t io {};
+        io.read = [] (void* buffer, size_t size, void* userData) -> size_t
+        {
+            auto& s = *static_cast<MemoryStream*> (userData);
+            auto bytes = std::min (size, s.data.size() - s.position);
+            std::memcpy (buffer, s.data.data() + s.position, bytes);
+            s.position += bytes;
+            return bytes;
+        };
+        io.read_data = &stream;
+        io.seek = [] (uint64_t position, void* userData) -> int
+        {
+            static_cast<MemoryStream*> (userData)->position = static_cast<size_t> (position);
+            return 0;
+        };
+        io.seek_data = &stream;
+
+        struct ScanBounds
+        {
+            const uint8_t* bufferStart = nullptr;
+            size_t dataSize = 0;
+            bool isEveryFrameInsideTheData = true;
+            int framesSeen = 0;
+        };
+
+        std::vector<uint8_t> buffer (128 * 1024);
+        ScanBounds bounds { buffer.data(), mp3.size() };
+
+        choc::audio::minimp3::mp3dec_iterate_cb (&io, buffer.data(), buffer.size(),
+            [] (void* userData, const uint8_t* frame, int, int, size_t bytesFromFrame, uint64_t, choc::audio::minimp3::mp3dec_frame_info_t*) -> int
+            {
+                auto& b = *static_cast<ScanBounds*> (userData);
+                auto frameOffset = static_cast<size_t> (frame - b.bufferStart);
+
+                if (frameOffset + bytesFromFrame > b.dataSize)
+                    b.isEveryFrameInsideTheData = false;
+
+                ++b.framesSeen;
+                return 0;
+            }, &bounds);
+
+        CHOC_EXPECT_TRUE (bounds.framesSeen > 0);
+        CHOC_EXPECT_TRUE (bounds.isEveryFrameInsideTheData);
+    }
+
+    {
+        CHOC_TEST (WAVSecondFmtChunkDescribingSmallerSamples)
+
+        choc::audio::WAVAudioFileFormat<true> wavFormat;
+        auto wav = createTestFile (wavFormat, choc::audio::BitDepth::float64, 2, 1024);
+
+        // A second fmt chunk, in a format the reader doesn't decode, describing 16-bit
+        // stereo: its block align and sample size replaced the first chunk's, but the
+        // float64 sample type stayed, so each read decoded 8-byte samples out of a
+        // buffer filled for 2-byte ones
+        auto appendInt = [&] (uint32_t value, int numBytes)
+        {
+            for (int i = 0; i < numBytes; ++i)
+                wav += static_cast<char> ((value >> (8 * i)) & 0xff);
+        };
+
+        wav += "fmt ";
+        appendInt (16, 4);
+        appendInt (0x6750, 2); // WAVE_FORMAT_OGG_VORBIS_MODE_2
+        appendInt (2, 2);
+        appendInt (44100, 4);
+        appendInt (44100 * 4, 4);
+        appendInt (4, 2);
+        appendInt (16, 2);
+
+        auto riffSize = static_cast<uint32_t> (wav.size() - 8);
+        for (int i = 0; i < 4; ++i)
+            wav[4 + static_cast<size_t> (i)] = static_cast<char> ((riffSize >> (8 * i)) & 0xff);
+
+        auto reader = createTestReader<choc::audio::WAVAudioFileFormat<false>> (wav);
+
+        if (reader != nullptr)
+        {
+            auto buffer = choc::buffer::ChannelArrayBuffer<float> (2, 1024);
+            CHOC_EXPECT_FALSE (reader->readFrames (0, buffer.getView()));
+        }
+    }
+
+    {
+        CHOC_TEST (FLACFramesWithFewerChannelsThanTheStreamInfo)
+
+        choc::audio::FLACAudioFileFormat<true> flacFormat;
+        auto flac = createTestFile (flacFormat, choc::audio::BitDepth::int16, 1, 4096);
+
+        // The STREAMINFO block follows "fLaC" and its 4-byte header; 100 bits in, its
+        // channel count minus one fills bits 1-3 of byte 12. Claiming 8 channels leaves
+        // the mono frames below it handing the reader 7 channels it doesn't have
+        constexpr size_t channelCountByte = 4 + 4 + 12;
+        flac[channelCountByte] = static_cast<char> ((flac[channelCountByte] & 0xf1) | (7 << 1));
+
+        auto reader = createTestReader<choc::audio::FLACAudioFileFormat<false>> (flac);
+        CHOC_EXPECT_TRUE (reader != nullptr);
+        CHOC_EXPECT_EQ (reader->getProperties().numChannels, 8u);
+
+        auto buffer = choc::buffer::ChannelArrayBuffer<float> (8, 4096);
+        CHOC_EXPECT_FALSE (reader->readFrames (0, buffer.getView()));
     }
 }
 
